@@ -1,7 +1,7 @@
 {
   "name": "opencode-token-guard",
-  "version": "0.1.0",
-  "description": "OpenCode plugin: guards against token burn in long agent sessions — rations un-batched bash calls, throttles premature verification runs, and nudges at step/context budgets.",
+  "version": "0.2.0",
+  "description": "OpenCode V2 plugin: guards against token burn in long agent sessions — rations un-batched bash calls, throttles premature verification runs, and nudges at step/context budgets.",
   "license": "MIT",
   "author": "Performance Dudes",
   "repository": "performance-dudes/ai-plugins",
@@ -30,7 +30,7 @@
     "efficiency"
   ],
   "devDependencies": {
-    "@opencode-ai/plugin": "^1.18.15",
+    "@opencode/plugin": "^2.3.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0"
   }

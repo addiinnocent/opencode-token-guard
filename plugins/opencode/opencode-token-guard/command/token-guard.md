@@ -17,22 +17,28 @@ Fields: `stepBudget` / `contextBudget` / `verifyChurn` / `blockedBashStreaks` / 
 kind), `total`, `sessions` (distinct plugin instances that fired), `firstFiring` /
 `lastFiring`. The file was seeded from the logs on 2026-09-28, so it reads all-time.
 
-**Fallback: scrape the log** if the metrics file is missing or unreadable. The plugin also
-logs one WARN line per firing via `client.app.log`, embedded in
-`~/.local/share/opencode/log/opencode.log` (a single append-only file; use `rg -a` — the
-file contains null bytes):
+**Fallback: scrape the plugin log** if the metrics file is missing or unreadable. The plugin also
+appends one line per firing to `~/.local/share/opencode/token-guard.log` (override:
+`TOKEN_GUARD_LOG_PATH`):
 
 ```bash
-rg -a --no-filename 'level=WARN run=\S+ message="token-guard: ' ~/.local/share/opencode/log/opencode.log
+cat ~/.local/share/opencode/token-guard.log
 ```
 
 Classify each line by its message prefix into six kinds:
-- `provider steps` — step-budget nudge (capture the step count and the `run=<id>`)
+- `provider steps` — step-budget nudge (capture the step count)
 - `context` — context-size nudge
 - `verification ran after only` — verify-churn nudge (capture the edit count)
 - `consecutive single-purpose` — a blocked bash streak (the block itself)
 - `mutates state outside the project root` — an outside-mutation block
 - `asked the user to run/do work outside` — an offload-ask warning
+
+Firings from before the OpenCode V2 port (plugin `0.1.0`) were only written to the server log
+`~/.local/share/opencode/log/opencode.log` (use `rg -a`, the file contains null bytes):
+
+```bash
+rg -a --no-filename 'level=WARN run=\S+ message="token-guard: ' ~/.local/share/opencode/log/opencode.log
+```
 
 ## 2. Report
 

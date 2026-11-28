@@ -1,4 +1,4 @@
-import type { Plugin } from '@opencode-ai/plugin'
+import type * as SDK from '@opencode/plugin'
 import {
   Guard,
   classifyBash,
@@ -8,25 +8,22 @@ import {
   optionsFromEnv,
   outsideMutationReason,
 } from './guard.js'
+import { appendWarning } from './log.js'
 import { bumpMetrics, type FiringKind } from './metrics.js'
 
 export * from './guard.js'
+export * from './log.js'
 export * from './metrics.js'
 
-interface ToolInput {
-  tool: string
-}
+type Plugin = SDK.Plugin.Plugin
 
-interface ToolArgs {
-  command?: string
-  [k: string]: unknown
-}
+/** OpenCode V2's shell executor; its `command` argument is a shell command line. */
+const SHELL_TOOL = 'shell'
+const EDIT_TOOLS = new Set(['edit', 'write'])
 
-interface MessageInfo {
-  id?: string
-  role?: string
-  tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }
-  cost?: { [k: string]: unknown }
+function shellCommand(input: unknown): string | undefined {
+  const command = (input as { command?: unknown } | null | undefined)?.command
+  return typeof command === 'string' ? command : undefined
 }
 
 /**
@@ -34,98 +31,94 @@ interface MessageInfo {
  * the full (cached) conversation, so the plugin attacks step count and context
  * size directly:
  *
- * - blocks streaks of single-purpose bash calls (chain/batch instead),
+ * - blocks streaks of single-purpose shell calls (chain/batch instead),
  * - nudges when verification runs happen after too few edits,
  * - nudges at a step budget and a context-size budget per session,
- * - blocks bash mutations outside the project root and warns when the
+ * - blocks shell mutations outside the project root and warns when the
  *   assistant tries to offload in-project work onto the user.
  *
  * Thresholds are configurable via TOKEN_GUARD_* environment variables.
  */
-const TokenGuard: Plugin = async ({ client, directory }) => {
-  const guard = new Guard(optionsFromEnv())
-  const seenMessages = new Set<string>()
-  // messageID -> partID -> latest text of streamed assistant text parts.
-  const textParts = new Map<string, Map<string, string>>()
+export const TokenGuard: Plugin = {
+  id: 'token-guard',
+  async setup(ctx) {
+    const guard = new Guard(optionsFromEnv())
+    const seenSteps = new Set<string>()
+    // assistantMessageID -> ordinal -> text of the assistant's text parts.
+    const textParts = new Map<string, Map<number, string>>()
 
-  const notify = async (kind: FiringKind, message: string) => {
-    await bumpMetrics(kind)
-    await client.app.log({ body: { service: 'token-guard', level: 'warn', message } }).catch(() => {})
-  }
+    const notify = async (kind: FiringKind, message: string) => {
+      await bumpMetrics(kind)
+      await appendWarning(message)
+    }
 
-  return {
-    'tool.execute.before': async (input: ToolInput, output: { args: ToolArgs }) => {
-      if (input.tool === 'bash' && typeof output.args.command === 'string') {
-        if (mutatesOutsideProject(output.args.command, directory)) {
-          await bumpMetrics('blockedOutsideMutation')
-          throw new Error(outsideMutationReason(directory))
-        }
-        const decision = guard.onBashBefore(output.args.command)
-        if (!decision.allow) {
-          await bumpMetrics('blockedBashStreaks')
-          throw new Error(decision.reason)
-        }
-      }
-      if (input.tool === 'edit' || input.tool === 'write') guard.onEdit()
-    },
-
-    'tool.execute.after': async (input: ToolInput & { args?: ToolArgs }) => {
-      if (input.tool === 'bash' && typeof input.args?.command === 'string') {
-        if (classifyBash(input.args.command) === 'verify') {
-          const nudge = guard.onVerifyAfter(input.args.command)
-          if (nudge) await notify('verifyChurn', nudge)
+    await ctx.tool.hook('execute.before', async (event) => {
+      if (event.tool === SHELL_TOOL) {
+        const command = shellCommand(event.input)
+        if (command !== undefined) {
+          if (mutatesOutsideProject(command, ctx.location.directory)) {
+            await bumpMetrics('blockedOutsideMutation')
+            throw new Error(outsideMutationReason(ctx.location.directory))
+          }
+          const decision = guard.onBashBefore(command)
+          if (!decision.allow) {
+            await bumpMetrics('blockedBashStreaks')
+            throw new Error(decision.reason)
+          }
         }
       }
-    },
+      if (EDIT_TOOLS.has(event.tool)) guard.onEdit()
+    })
 
-    event: async ({ event }: { event: { type: string; properties?: unknown } }) => {
-      if (event.type === 'message.part.updated') {
-        const props = (event.properties as
-          | { info?: { type?: string; text?: unknown; messageID?: string }; partID?: string }
-          | undefined) ?? {}
-        const part = props.info
-        if (
-          part?.type === 'text' &&
-          typeof part.text === 'string' &&
-          part.messageID &&
-          props.partID
-        ) {
-          let parts = textParts.get(part.messageID)
+    await ctx.tool.hook('execute.after', async (event) => {
+      if (event.tool !== SHELL_TOOL) return
+      const command = shellCommand(event.input)
+      if (command === undefined || classifyBash(command) !== 'verify') return
+      const nudge = guard.onVerifyAfter(command)
+      if (nudge) await notify('verifyChurn', nudge)
+    })
+
+    // One plugin instance exists per location and every instance sees the event
+    // stream of every session, so each counts only its own location's steps.
+    const directory = ctx.location.directory
+    const controller = new AbortController()
+    void (async () => {
+      for await (const event of ctx.event.subscribe({
+        types: ['session.text.ended', 'session.step.ended'],
+        signal: controller.signal,
+      })) {
+        if (event.location?.directory !== directory) continue
+        const { assistantMessageID } = event.data
+        if (event.type === 'session.text.ended') {
+          let parts = textParts.get(assistantMessageID)
           if (!parts) {
             parts = new Map()
-            textParts.set(part.messageID, parts)
+            textParts.set(assistantMessageID, parts)
           }
-          parts.set(props.partID, part.text)
+          parts.set(event.data.ordinal, event.data.text)
+          continue
         }
-        return
-      }
-      if (event.type !== 'message.updated') return
-      const info = (event.properties as { info?: MessageInfo } | undefined)?.info
-      if (!info || !info.id || seenMessages.has(info.id)) return
+        if (seenSteps.has(assistantMessageID)) continue
+        seenSteps.add(assistantMessageID)
 
-      // The message is complete: scan its accumulated text before anything else.
-      const parts = textParts.get(info.id)
-      if (parts) {
-        textParts.delete(info.id)
-        if (info.role === 'assistant' && isOffloadAsk([...parts.values()].join('\n'))) {
+        // The step is complete: scan its accumulated text before anything else.
+        const parts = textParts.get(assistantMessageID)
+        textParts.delete(assistantMessageID)
+        if (parts && isOffloadAsk([...parts.values()].join('\n'))) {
           await notify('offloadAsk', OFFLOAD_MESSAGE)
         }
+
+        const stepNudge = guard.onAssistantStep()
+        if (stepNudge) await notify('stepBudget', stepNudge)
+
+        const { input, cache } = event.data.tokens
+        const ctxNudge = guard.onContextSize(input + cache.read + cache.write)
+        if (ctxNudge) await notify('contextBudget', ctxNudge)
       }
-      if (info.role !== 'assistant') return
-      seenMessages.add(info.id)
+    })()
 
-      const stepNudge = guard.onAssistantStep()
-      if (stepNudge) await notify('stepBudget', stepNudge)
-
-      const ctx =
-        (info.tokens?.input ?? 0) +
-        (info.tokens?.cacheRead ?? 0) +
-        (info.tokens?.cacheWrite ?? 0)
-      const ctxNudge = guard.onContextSize(ctx)
-      if (ctxNudge) await notify('contextBudget', ctxNudge)
-    },
-  }
+    return () => controller.abort()
+  },
 }
 
 export default TokenGuard
-export { TokenGuard }

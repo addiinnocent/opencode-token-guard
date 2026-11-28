@@ -1,6 +1,8 @@
 # opencode-token-guard
 
-OpenCode plugin that guards long agent sessions against **token burn**.
+OpenCode **V2** plugin that guards long agent sessions against **token burn**.
+V1 plugin implementations do not run in OpenCode V2; `0.1.0` was the last
+V1 build, `0.2.0` is the V2 port (same guards, new plugin API).
 
 The cost model of an interactive agent session is simple:
 
@@ -37,8 +39,10 @@ correct recovery: redo the change in-project with the edit/write tools, and if a
 permission prompt blocked an in-project action, narrow the command — never hand
 the work to the user.
 
-Warnings are written to the opencode log (`client.app.log`, service
-`token-guard`). Blocks surface as tool errors the model sees and can react to.
+Blocks surface as tool errors the model sees and can react to. Warnings go to
+the plugin's own log file (`~/.local/share/opencode/token-guard.log`, override
+with `TOKEN_GUARD_LOG_PATH`) and to the metrics file: OpenCode V2 plugins have
+no server-log API, and the background service discards console output.
 
 ## Metrics
 
@@ -70,15 +74,28 @@ numbers lives in [`command/token-guard.md`](command/token-guard.md).
 From npm (once published), add to `opencode.json`:
 
 ```json
-{ "plugin": ["opencode-token-guard"] }
+{ "plugins": ["opencode-token-guard"] }
 ```
 
 Or from a local build, drop a shim into your plugin directory:
 
 ```js
-// ~/.opencode/plugins/token-guard.js  (or ~/.config/opencode/plugins/)
+// ~/.config/opencode/plugins/token-guard.js
 export { TokenGuard, TokenGuard as default } from '<abs-path>/opencode-token-guard/dist/index.js'
 ```
+
+The shim is auto-loaded from that directory; `dist/index.js` has no runtime
+dependencies, so no install step is needed next to the build. Tests:
+`bash tests/opencode-token-guard/run.sh` (runs against the committed `dist/`).
+
+## What changed in the V2 port
+
+- The shell tool is `shell` in V2 (`bash` in V1); rationing and the
+  outside-mutation block hook `tool.execute.before` / `execute.after` for it.
+- Step, context and offload guards read the V2 event stream
+  (`session.step.ended`, `session.text.ended`) instead of `message.*` events.
+- OpenCode runs one plugin instance per location and every instance sees every
+  session's events, so each instance counts only the steps of its own location.
 
 ## The `/token-guard` command
 
@@ -105,6 +122,7 @@ All thresholds via environment variables:
 | `TOKEN_GUARD_STEP_BUDGET` | `200` | assistant steps before the session-length nudge |
 | `TOKEN_GUARD_CONTEXT_BUDGET` | `150000` | input tokens (incl. cache read) before the context nudge |
 | `TOKEN_GUARD_METRICS_PATH` | `~/.local/share/opencode/token-guard-metrics.json` | where the firing counters are persisted |
+| `TOKEN_GUARD_LOG_PATH` | `token-guard.log` next to the metrics file | where the warnings are appended |
 
 ## What it deliberately does not do
 
